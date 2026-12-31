@@ -1,4 +1,4 @@
-package io.github.nnkf123.lightlink
+package org.lightlink.portal
 
 import android.app.*
 import android.content.*
@@ -7,7 +7,7 @@ import android.os.*
 import java.time.*
 import java.time.format.DateTimeFormatter
 
-fun Context.endTime() = expiry(lastDay())
+fun Context.endTime() = if(p.getBoolean("continuous",false)) Long.MAX_VALUE else expiry(lastDay())
 fun Context.active() = p.getBoolean("enabled",false) && System.currentTimeMillis()<endTime()
 fun Context.record(s:String) {
     val now=ZonedDateTime.now(zone).format(DateTimeFormatter.ofPattern("MM-dd HH:mm:ss"))
@@ -34,6 +34,8 @@ class Watcher:Service() {
     private val nm by lazy { getSystemService(NotificationManager::class.java)!! }
     @Volatile private var stopped=false
     private var previous=""
+    private var matched=false
+    private var offline=false
     @Volatile private var checks=0
     @Volatile private var responses=0
     @Volatile private var successes=0
@@ -53,7 +55,7 @@ class Watcher:Service() {
         return Notification.Builder(this,"monitor").setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
             .setContentTitle(if(p.getBoolean("auto",false)) "轻连 · 自动认证" else "轻连 · 只读监测")
             .setContentText(s).setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open)
-            .addAction(act("立即检测",1,"check")).addAction(act("停止",2,"stop")).build()
+            .addAction(act("检查并按设置处理",1,"check")).addAction(act("停止",2,"stop")).build()
     }
     override fun onCreate() {
         super.onCreate()
@@ -85,7 +87,7 @@ class Watcher:Service() {
     }
     private fun status(s:String) {
         if(stopped || !active()) return
-        if(s!=previous) { record(s);previous=s }
+        if(s!=previous || p.getString("status","")!=s) { record(s);previous=s }
         nm.notify(21,notification(s))
     }
     private fun handle(page:Page):Boolean {
@@ -105,7 +107,8 @@ class Watcher:Service() {
     private fun checkNow() {
         checks++
         val link=campusLink()
-        if(link==null) { status("等待 轻连 · 请确认定位与权限");return }
+        matched=link!=null
+        if(link==null) { offline=false;status("等待指定 Wi-Fi · 请确认定位与权限");return }
         val time=ZonedDateTime.now(zone)
         val page=link.portal()
         if(handle(page)) {
@@ -113,13 +116,16 @@ class Watcher:Service() {
             return
         }
         if(link.internet()) {
+            offline=false
             successes++
+            if(p.getInt("failures",0)!=0) p.edit().putInt("failures",0).apply()
             if(p.getString("outage",null)==night(time))
                 p.edit().putString("recovered",night(time)).remove("outage").apply()
             status("轻连 · 互联网可用")
             return
         }
         if(campusLink()!=link) return
+        offline=true
         if(fast(time,null) && page in listOf(Page.ONLINE,Page.LOGIN))
             p.edit().putString("outage",night(time)).apply()
         if(page!=Page.LOGIN) { status("外网未确认 · 未见登录页");return }
@@ -128,6 +134,11 @@ class Watcher:Service() {
         fun allowed(now:Long)=maySubmit(!stopped && active(),p.getBoolean("auto",false),campusLink()==link,
             page,false,now,endTime(),p.getLong("block",0),attempts)
         if(!allowed(System.currentTimeMillis())) { status("等待认证冷却");return }
+        if(p.getInt("failures",0)>=3) {
+            p.edit().putBoolean("auto",false).apply()
+            status("连续三次未确认联网 · 请检查后重新启用")
+            return
+        }
         val data=try { Vault.read(this) } catch(_:Exception) {
             p.edit().putBoolean("auto",false).apply()
             status("凭据不可用 · 请重新录入");return
@@ -135,11 +146,20 @@ class Watcher:Service() {
         try {
             val result=link.portal(data) {
                 val now=System.currentTimeMillis()
-                allowed(now) && p.edit().putString("attempts",(attempts.filter { now-it<300000 }+now).joinToString(",")).commit()
-                    && !stopped && active() && p.getBoolean("auto",false) && now<endTime() && campusLink()==link
+                val day=ZonedDateTime.now(zone).toLocalDate().toString()
+                val count=if(p.getString("day","")==day) p.getInt("today",0) else 0
+                allowed(now) && p.edit().putInt("failures",p.getInt("failures",0)+1)
+                    .putString("day",day).putInt("today",count+1).putInt("total",p.getInt("total",0)+1)
+                    .putString("attempts",(attempts.filter { now-it<300000 }+now).joinToString(",")).commit()
+                    && !stopped && active() && p.getBoolean("auto",false) && System.currentTimeMillis()<endTime() && campusLink()==link
             }
             responses++
-            if(!handle(result)) status(if(link.internet()) "认证后外网可用" else "已提交 · 等待网络恢复")
+            if(result==Page.RESTRICTED) p.edit().putInt("failures",0).apply()
+            if(!handle(result)) {
+                offline=!link.internet()
+                if(!offline) p.edit().putInt("failures",0).apply()
+                status(if(!offline) "认证后外网可用" else "已提交 · 等待网络恢复")
+            }
         } finally { data.fill(0) }
     }
     private val task=object:Runnable {
@@ -156,8 +176,10 @@ class Watcher:Service() {
             catch(_:Exception) { status("网络或门户未确认 · 稍后复查") }
             val t=ZonedDateTime.now(zone)
             val wait=p.getLong("block",0)-System.currentTimeMillis()
-            val interval=if(wait>0) minOf(90000L,wait) else if(fast(t,p.getString("recovered",null))) 7000L else 60000L
-            schedule(minOf(interval,(endTime()-System.currentTimeMillis()).coerceAtLeast(0)))
+            val interval=if(wait>0) minOf(90000L,wait) else intervalMs(
+                fast(t,p.getString("recovered",null)),getSystemService(PowerManager::class.java)!!.isInteractive,matched,offline)
+            val next=if(matched && p.getString("recovered",null)!=night(t)) untilWindow(t) else Long.MAX_VALUE
+            schedule(minOf(interval,next,(endTime()-System.currentTimeMillis()).coerceAtLeast(0)))
         }
     }
     override fun onDestroy() {

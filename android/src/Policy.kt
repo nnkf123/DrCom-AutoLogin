@@ -1,4 +1,4 @@
-package io.github.nnkf123.lightlink
+package org.lightlink.portal
 
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -46,3 +46,26 @@ fun maySubmit(enabled:Boolean, auto:Boolean, sameWifi:Boolean, page:Page, online
               now:Long, deadline:Long, blockedUntil:Long, attempts:List<Long>) =
     enabled && auto && sameWifi && page==Page.LOGIN && !online && now<deadline &&
         now>=blockedUntil && eligible(attempts,now)
+
+fun validPrefixes(xs:Set<String>)=xs.isNotEmpty() && xs.size<=16 && xs.all {
+    it.startsWith("10.") && it.substringAfter(".").let { n -> n.toIntOrNull() in 0..255 && n.toInt().toString()==n }
+}
+fun privateHost(s:String):Boolean {
+    val parts=s.split(".")
+    if(parts.size!=4 || !parts.all { it.toIntOrNull() in 0..255 && it.toInt().toString()==it }) return false
+    return parts[0]=="10" || (parts[0]=="172" && parts[1].toInt() in 16..31) ||
+        (parts[0]=="192" && parts[1]=="168")
+}
+fun intervalMs(nightMode:Boolean, awake:Boolean, matched:Boolean, offline:Boolean):Long = when {
+    !matched -> 300000L
+    nightMode -> 7000L
+    offline -> 10000L
+    !awake -> 180000L
+    else -> 60000L
+}
+
+fun untilWindow(t:ZonedDateTime):Long {
+    val base=t.toLocalDate().atStartOfDay(t.zone)
+    return listOf(7L,1420L,1437L,1447L).map { base.plusMinutes(it) }
+        .filter { it.isAfter(t) }.minOf { Duration.between(t,it).toMillis().coerceAtLeast(1) }
+}

@@ -1,7 +1,13 @@
-package io.github.nnkf123.lightlink
+package org.lightlink.portal
 import java.time.*
 
 fun main() {
+    check(privateHost("172.16.0.1") && privateHost("192.168.0.1") && privateHost("10.0.0.1"))
+    for(host in listOf("172.32.0.1","1.1.1.1","127.0.0.1","10.0.0.1@evil","10.0.0.01","10.0.0.1/","")) check(!privateHost(host))
+    check(!validPrefixes(setOf("10.256")) && !validPrefixes(setOf("192.168")) && !validPrefixes(emptySet()))
+    check(validPrefixes(setOf("10.41","10.42")))
+    check(intervalMs(false,false,true,false)==180000L && intervalMs(true,false,true,false)==7000L)
+    check(intervalMs(false,true,true,true)==10000L && intervalMs(true,true,false,true)==300000L)
     fun campus(name:String, ip:String)=campus(name,ip,wifiId("DemoNet"),setOf("10.41","10.42"))
     check(campus("DemoNet","10.41.0.1"))
     check(campus("\"DemoNet\"","10.42.255.254"))
@@ -14,6 +20,8 @@ fun main() {
     check(classify("redirect")==Page.UNKNOWN)
     check(String(form("test+1","demo"))=="DDDDD=test%2B1&upass=64b8d64c0d95f9210bdb90c8960313e4123456782&R1=0&R2=1&para=00&0MKKey=123456&v6ip=")
     val t=ZonedDateTime.of(2027,1,9,23,40,0,0,zone)
+    check(untilWindow(t.minusSeconds(13))==13000L)
+    check(untilWindow(t.plusMinutes(26))==60000L)
     for(m in 0..35) {
         val time=t.plusMinutes(m.toLong())
         check(fast(time,null)==(m in 0..10 || m in 17..25 || m in 27..33))

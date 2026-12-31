@@ -1,0 +1,25 @@
+name: Source checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check public tree
+        run: python tools/check_public.py
+      - name: Build and test Windows offline
+        run: ./windows/build.ps1
+  android-policy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test Android policy offline
+        run: |
+          kotlinc android/src/Policy.kt android/tests/PolicyTest.kt -include-runtime -d tests.jar
+          java -jar tests.jar

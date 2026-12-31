@@ -1,4 +1,4 @@
-package io.github.nnkf123.lightlink
+package org.lightlink.portal
 
 import android.content.Context
 import android.net.*
@@ -14,7 +14,7 @@ import javax.net.ssl.*
 val Context.p get() = getSharedPreferences("local",Context.MODE_PRIVATE)
 fun Context.lastDay():String {
     p.getString("end",null)?.let { return it }
-    val date=INITIAL_DAY.ifBlank { java.time.LocalDate.now(zone).toString() }
+    val date=java.time.LocalDate.now(zone).toString()
     p.edit().putString("end",date).apply()
     return date
 }
@@ -47,25 +47,37 @@ object Vault {
     }
 }
 
-data class Link(val network:Network,val ip:String)
+data class Profile(val id:String,val prefixes:Set<String>,val host:String,val secure:Boolean,val bssid:String="")
+fun Context.profile():Profile? {
+    val host=p.getString("host","")!!
+    val id=p.getString("wifi","")!!
+    val prefixes=p.getString("ranges","")!!.split(",").toSet()
+    if(!privateHost(host) || !validPrefixes(prefixes) || id.length!=64) return null
+    return Profile(id,prefixes,host,p.getBoolean("https",false),p.getString("ap","")!!)
+}
+data class Link(val network:Network,val ip:String,val profile:Profile)
 @Suppress("DEPRECATION")
 fun Context.campusLink():Link? {
+    val config=profile() ?: return null
     val cm=getSystemService(ConnectivityManager::class.java)!!
     val wi=applicationContext.getSystemService(WifiManager::class.java)!!.connectionInfo ?: return null
     if(wi.supplicantState!=SupplicantState.COMPLETED) return null
     val ip=(0..3).joinToString(".") { ((wi.ipAddress ushr (it*8)) and 255).toString() }
-    if(!campus(wi.ssid ?: return null,ip,WIFI_ID,PREFIXES)) return null
+    if(!campus(wi.ssid ?: return null,ip,config.id,config.prefixes)) return null
+    if(config.bssid.isNotBlank() && !config.bssid.equals(wi.bssid,true)) return null
     for(n in cm.allNetworks) {
         val cap=cm.getNetworkCapabilities(n) ?: continue
         if(!cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || !cap.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
-        if(cm.getLinkProperties(n)?.linkAddresses?.any { it.address.hostAddress==ip }==true) return Link(n,ip)
+        if(cm.getLinkProperties(n)?.linkAddresses?.any { it.address.hostAddress==ip }==true) return Link(n,ip,config)
     }
     return null
 }
 
 fun Link.portal(data:ByteArray?=null, guard:()->Boolean={false}):Page {
     val path=if(data==null) "/" else "/0.htm"
-    val conn=network.openConnection(URL("http://$PORTAL_IP"+path),java.net.Proxy.NO_PROXY) as HttpURLConnection
+    require(privateHost(profile.host))
+    val scheme=if(profile.secure) "https" else "http"
+    val conn=network.openConnection(URL(scheme,profile.host,path),java.net.Proxy.NO_PROXY) as HttpURLConnection
     try {
         conn.instanceFollowRedirects=false
         conn.useCaches=false

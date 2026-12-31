@@ -1,5 +1,5 @@
 """Build a test APK with Android SDK, Kotlin CLI, Python 3.10+ and JDK 21."""
-import ipaddress, os, subprocess, zipfile, hashlib, shutil, datetime
+import os, subprocess, zipfile, hashlib, shutil
 from pathlib import Path
 
 os.chdir(Path(__file__).resolve().parent)
@@ -23,34 +23,10 @@ def compile_kt(target, *src):
         "-no-stdlib","-no-reflect","-jvm-target","17","-cp",str(stdlib)+os.pathsep+str(android),*src,"-d",out/target)
 
 compile_kt("tests.jar","src/Policy.kt","tests/PolicyTest.kt")
-run("java","-cp",str(out/"tests.jar")+os.pathsep+str(stdlib),"io.github.nnkf123.lightlink.PolicyTestKt")
-day = os.getenv("PORTAL_INITIAL_DAY","")
-if day:
-    day = datetime.date.fromisoformat(day).isoformat()
-defaults = out/"Defaults.kt"
-wifi = os.getenv("PORTAL_WIFI","DemoNet")
-addr = ipaddress.IPv4Address(os.getenv("PORTAL_IP","192.0.2.1"))
-prefixes = os.getenv("PORTAL_PREFIXES","10.41,10.42").split(",")
-if not wifi or wifi=="<unknown ssid>" or not all(
-        ipaddress.IPv4Network(x+".0.0/16").subnet_of(ipaddress.IPv4Network("10.0.0.0/8"))
-        for x in prefixes):
-    raise ValueError("Invalid network profile")
-if not (str(addr)=="192.0.2.1" or any(addr in ipaddress.IPv4Network(block)
-        for block in ["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"])):
-    raise ValueError("Expected private portal IP")
-defaults.write_text(f"""package io.github.nnkf123.lightlink
-const val INITIAL_DAY = "{day}"
-const val WIFI_ID = "{hashlib.sha256(wifi.encode()).hexdigest()}"
-const val PORTAL_IP = "{addr}"
-val PREFIXES = setOf({','.join('"'+x+'"' for x in prefixes)})
-""", encoding="utf-8")
-resources=out/"res"
-for src in Path("res").rglob("*.xml"):
-    dest=resources/src.relative_to("res")
-    dest.parent.mkdir(exist_ok=True,parents=True)
-    dest.write_text(src.read_text(encoding="utf-8").replace("portal.invalid",str(addr)),encoding="utf-8")
-compile_kt("app.jar", defaults, *sorted(Path("src").glob("*.kt")))
-run(tools/"aapt2","compile","--dir",resources,"-o",out/"res.zip")
+run("java","-cp",str(out/"tests.jar")+os.pathsep+str(stdlib),"org.lightlink.portal.PolicyTestKt")
+# Network settings are enrolled at runtime, never read from the build environment.
+compile_kt("app.jar", *sorted(Path("src").glob("*.kt")))
+run(tools/"aapt2","compile","--dir","res","-o",out/"res.zip")
 run(tools/"aapt2","link","-I",android,"--manifest","AndroidManifest.xml","-o",out/"base.apk",out/"res.zip")
 run("java","-cp",tools/"lib/d8.jar","com.android.tools.r8.D8","--release","--min-api","31",
     "--lib",android,"--output",out/"dex.zip",out/"app.jar",stdlib)

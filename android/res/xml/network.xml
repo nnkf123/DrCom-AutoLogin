@@ -1,0 +1,4 @@
+<network-security-config>
+    <!-- Runtime private IPv4 allowlist in Policy.kt. No redirects or WebView. -->
+    <base-config cleartextTrafficPermitted="true"/>
+</network-security-config>
