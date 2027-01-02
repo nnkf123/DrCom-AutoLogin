@@ -21,5 +21,5 @@ jobs:
           persist-credentials: false
       - name: Test Android policy offline
         run: |
-          kotlinc android/src/Policy.kt android/tests/PolicyTest.kt -include-runtime -d tests.jar
+          kotlinc android/src/Policy.kt android/src/UiPolicy.kt android/tests/PolicyTest.kt android/tests/AutoTest.kt -include-runtime -d tests.jar
           java -jar tests.jar

@@ -2,7 +2,7 @@ package org.lightlink.portal
 
 import android.content.Context
 import android.net.*
-import android.net.wifi.*
+
 import android.security.keystore.*
 import android.util.Base64
 import java.net.*
@@ -12,11 +12,35 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.net.ssl.*
 
 val Context.p get() = getSharedPreferences("local",Context.MODE_PRIVATE)
-fun Context.lastDay():String {
-    p.getString("end",null)?.let { return it }
-    val date=java.time.LocalDate.now(zone).toString()
-    p.edit().putString("end",date).apply()
-    return date
+fun Context.ensureDefaults(){
+    if(p.getBoolean("defaults_v2",false))return
+    synchronized(DefaultsLock){
+        if(p.getBoolean("defaults_v2",false))return
+        val existing=p.contains("host")||p.contains("blob")||p.contains("end")||p.contains("enabled")
+        val e=p.edit()
+        if(!p.contains("continuous"))e.putBoolean("continuous",!existing)
+        if(!p.contains("end"))e.putString("end",java.time.LocalDate.now(zone).plusDays(30).toString())
+        if(!p.contains("quiet_enabled"))e.putBoolean("quiet_enabled",false)
+        // Public 3.1 profiles did not store the expected DNS. Require re-enrollment
+        // before resuming any old automatic authentication, never guess the network.
+        if(existing&&!privateHost(p.getString("campusDns","").orEmpty())){
+            e.putBoolean("enabled",false).putBoolean("auto",false).putBoolean("setup_verified",false)
+        }
+        e.putBoolean("defaults_v2",true).commit()
+
+    }
+}
+private object DefaultsLock
+fun Context.lastDay():String {ensureDefaults();return p.getString("end",java.time.LocalDate.now(zone).plusDays(30).toString())!!}
+fun Context.schoolWindow():DailyWindow? {
+    ensureDefaults()
+    if(!p.getBoolean("quiet_enabled",false))return null
+    return runCatching{DailyWindow(p.getInt("quiet_start",-1),p.getInt("quiet_resume",-1))}.getOrNull()
+}
+fun Context.windowLabel():String {
+    val window=schoolWindow()?:return "未设置"
+    fun fmt(n:Int)=java.time.LocalTime.ofSecondOfDay(n.toLong()).toString()
+    return fmt(window.start)+" – "+fmt(window.resume)
 }
 object Vault {
     private const val alias="campus.v1"
@@ -47,31 +71,52 @@ object Vault {
     }
 }
 
-data class Profile(val id:String,val prefixes:Set<String>,val host:String,val secure:Boolean,val bssid:String="")
+data class Profile(val id:String,val prefixes:Set<String>,val host:String,val secure:Boolean,val bssid:String="",val dns:String="")
 fun Context.profile():Profile? {
+    migrateLegacyProfile()
     val host=p.getString("host","")!!
     val id=p.getString("wifi","")!!
     val prefixes=p.getString("ranges","")!!.split(",").toSet()
-    if(!privateHost(host) || !validPrefixes(prefixes) || id.length!=64) return null
-    return Profile(id,prefixes,host,p.getBoolean("https",false),p.getString("ap","")!!)
+    if(!privateHost(host) || !validPrefixes(prefixes) || id.length!=64 || !privateHost(p.getString("campusDns","").orEmpty())) return null
+    return Profile(id,prefixes,host,p.getBoolean("https",false),p.getString("ap","")!!,p.getString("campusDns","")!!)
 }
 data class Link(val network:Network,val ip:String,val profile:Profile)
+
+enum class LinkState { READY, NOT_CONFIGURED, LEGACY_BSSID, NO_WIFI, PENDING, OTHER, AMBIGUOUS }
+data class LinkDiagnosis(val state:LinkState,val link:Link?=null)
 @Suppress("DEPRECATION")
-fun Context.campusLink():Link? {
-    val config=profile() ?: return null
+fun Context.campusDiagnosis():LinkDiagnosis {
+    val config=profile() ?: return LinkDiagnosis(LinkState.NOT_CONFIGURED)
+    if(config.bssid.isNotBlank()) return LinkDiagnosis(LinkState.LEGACY_BSSID)
     val cm=getSystemService(ConnectivityManager::class.java)!!
-    val wi=applicationContext.getSystemService(WifiManager::class.java)!!.connectionInfo ?: return null
-    if(wi.supplicantState!=SupplicantState.COMPLETED) return null
-    val ip=(0..3).joinToString(".") { ((wi.ipAddress ushr (it*8)) and 255).toString() }
-    if(!campus(wi.ssid ?: return null,ip,config.id,config.prefixes)) return null
-    if(config.bssid.isNotBlank() && !config.bssid.equals(wi.bssid,true)) return null
-    for(n in cm.allNetworks) {
-        val cap=cm.getNetworkCapabilities(n) ?: continue
-        if(!cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || !cap.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
-        if(cm.getLinkProperties(n)?.linkAddresses?.any { it.address.hostAddress==ip }==true) return Link(n,ip,config)
+    var wifiSeen=false
+    var pending=false
+    val links=cm.allNetworks.flatMap { n ->
+        val caps=cm.getNetworkCapabilities(n) ?: return@flatMap emptyList<Link>()
+        if(!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return@flatMap emptyList<Link>()
+        wifiSeen=true
+        val props=cm.getLinkProperties(n) ?: run { pending=true;return@flatMap emptyList<Link>() }
+        val gateway=props.routes.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }?.gateway?.hostAddress
+        val dns=props.dnsServers.mapNotNull { it.hostAddress }.toSet()
+        if(gateway==null || dns.isEmpty() || props.linkAddresses.none { it.address is Inet4Address }) {
+            pending=true;return@flatMap emptyList<Link>()
+        }
+        props.linkAddresses.mapNotNull { entry ->
+            val ip=entry.address.hostAddress ?: return@mapNotNull null
+            if(entry.address is Inet4Address && campusSignals(ip,config.prefixes,gateway,dns,config.dns)) Link(n,ip,config) else null
+        }
     }
-    return null
+    return when {
+        links.size==1 -> LinkDiagnosis(LinkState.READY,links.single())
+        links.size>1 -> LinkDiagnosis(LinkState.AMBIGUOUS)
+        !wifiSeen -> LinkDiagnosis(LinkState.NO_WIFI)
+        pending -> LinkDiagnosis(LinkState.PENDING)
+        else -> LinkDiagnosis(LinkState.OTHER)
+    }
 }
+fun Context.campusLink():Link? = campusDiagnosis().link
+
 
 fun Link.portal(data:ByteArray?=null, guard:()->Boolean={false}):Page {
     val path=if(data==null) "/" else "/0.htm"

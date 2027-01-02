@@ -22,7 +22,7 @@ def compile_kt(target, *src):
     run("java","-cp",classpath,"org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
         "-no-stdlib","-no-reflect","-jvm-target","17","-cp",str(stdlib)+os.pathsep+str(android),*src,"-d",out/target)
 
-compile_kt("tests.jar","src/Policy.kt","tests/PolicyTest.kt")
+compile_kt("tests.jar","src/Policy.kt","src/UiPolicy.kt","tests/PolicyTest.kt","tests/AutoTest.kt")
 run("java","-cp",str(out/"tests.jar")+os.pathsep+str(stdlib),"org.lightlink.portal.PolicyTestKt")
 # Network settings are enrolled at runtime, never read from the build environment.
 compile_kt("app.jar", *sorted(Path("src").glob("*.kt")))
